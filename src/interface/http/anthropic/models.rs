@@ -10,9 +10,27 @@ use super::dto::Model;
 ///
 /// 每次调用都会重新构造一份 owned `Vec<Model>`，避免 `Lazy` 的 `Send + Sync` 噪音
 /// 也避免与 axum `Json` 共享所有权时的不必要约束。
-/// 列表本身只有 18 项，重复构造的代价远低于运行时 lock。
+/// 列表本身只有 20 项，重复构造的代价远低于运行时 lock。
 pub fn supported_models() -> Vec<Model> {
     vec![
+        Model {
+            id: "claude-opus-5-5".to_string(),
+            object: "model".to_string(),
+            created: 1790035200, // Sep 22, 2026
+            owned_by: "anthropic".to_string(),
+            display_name: "Claude Opus 5.5".to_string(),
+            model_type: "chat".to_string(),
+            max_tokens: 128_000,
+        },
+        Model {
+            id: "claude-opus-5-5-thinking".to_string(),
+            object: "model".to_string(),
+            created: 1790035200, // Sep 22, 2026
+            owned_by: "anthropic".to_string(),
+            display_name: "Claude Opus 5.5 (Thinking)".to_string(),
+            model_type: "chat".to_string(),
+            max_tokens: 128_000,
+        },
         Model {
             id: "claude-opus-5".to_string(),
             object: "model".to_string(),
@@ -188,6 +206,8 @@ mod tests {
         let models = supported_models();
         let ids: HashSet<&str> = models.iter().map(|m| m.id.as_str()).collect();
         for expected in [
+            "claude-opus-5-5",
+            "claude-opus-5-5-thinking",
             "claude-opus-5",
             "claude-opus-5-thinking",
             "claude-sonnet-5",
@@ -215,15 +235,16 @@ mod tests {
     fn supported_models_preserves_order() {
         let models = supported_models();
         let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
-        assert_eq!(ids[0], "claude-opus-5");
-        assert_eq!(ids[2], "claude-sonnet-5");
-        assert_eq!(ids[4], "claude-opus-4-8");
-        assert_eq!(ids[6], "claude-opus-4-7");
-        assert_eq!(ids[8], "claude-opus-4-6");
-        assert_eq!(ids[10], "claude-sonnet-4-6");
-        assert_eq!(ids[12], "claude-opus-4-5-20251101");
-        assert_eq!(ids[16], "claude-haiku-4-5-20251001");
-        assert_eq!(ids.len(), 18);
+        assert_eq!(ids[0], "claude-opus-5-5");
+        assert_eq!(ids[2], "claude-opus-5");
+        assert_eq!(ids[4], "claude-sonnet-5");
+        assert_eq!(ids[6], "claude-opus-4-8");
+        assert_eq!(ids[8], "claude-opus-4-7");
+        assert_eq!(ids[10], "claude-opus-4-6");
+        assert_eq!(ids[12], "claude-sonnet-4-6");
+        assert_eq!(ids[14], "claude-opus-4-5-20251101");
+        assert_eq!(ids[18], "claude-haiku-4-5-20251001");
+        assert_eq!(ids.len(), 20);
     }
 
     #[test]
