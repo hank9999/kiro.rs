@@ -622,26 +622,28 @@ mod tests {
 
     #[test]
     fn test_map_model_sonnet() {
-        assert_eq!(
-            map_model("claude-sonnet-4-6"),
-            Some("claude-sonnet-4.6".to_string())
-        );
-        assert_eq!(
-            map_model("claude-sonnet-4-5-20250929"),
-            Some("claude-sonnet-4.5".to_string())
-        );
+        for (model, expected) in [
+            ("claude-sonnet-4-5-20250929", "claude-sonnet-4.5"),
+            ("claude-sonnet-4.5", "claude-sonnet-4.5"),
+            ("claude-sonnet-4-6", "claude-sonnet-4.6"),
+            ("claude-sonnet-4.6", "claude-sonnet-4.6"),
+        ] {
+            assert_eq!(map_model(model), Some(expected.to_string()), "{model}");
+        }
     }
 
     #[test]
     fn test_map_model_opus() {
-        assert_eq!(
-            map_model("claude-opus-4-6"),
-            Some("claude-opus-4.6".to_string())
-        );
-        assert_eq!(
-            map_model("claude-opus-4-5-20251101"),
-            Some("claude-opus-4.5".to_string())
-        );
+        for (model, expected) in [
+            ("claude-opus-4-5-20251101", "claude-opus-4.5"),
+            ("claude-opus-4.5", "claude-opus-4.5"),
+            ("claude-opus-4-6", "claude-opus-4.6"),
+            ("claude-opus-4.6", "claude-opus-4.6"),
+            ("claude-opus-4-7", "claude-opus-4.7"),
+            ("claude-opus-4.7", "claude-opus-4.7"),
+        ] {
+            assert_eq!(map_model(model), Some(expected.to_string()), "{model}");
+        }
     }
 
     #[test]
@@ -655,9 +657,16 @@ mod tests {
 
     #[test]
     fn test_map_model_unsupported() {
-        assert!(map_model("gpt-4").is_none());
-        assert!(map_model("claude-sonnet-4-20250514").is_none());
-        assert!(map_model("claude-opus-4-20250514").is_none());
+        for model in [
+            "gpt-4",
+            "claude-sonnet-4",
+            "claude-sonnet-4-20250514",
+            "claude-3-5-sonnet-20241022",
+            "claude-opus-4",
+            "claude-opus-4-20250514",
+        ] {
+            assert_eq!(map_model(model), None, "{model}");
+        }
     }
 
     #[test]
