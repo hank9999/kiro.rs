@@ -55,6 +55,9 @@ pub fn map_model(model: &str) -> Option<String> {
         "claude-opus-4-6" | "claude-opus-4.6" => Some("claude-opus-4.6".to_string()),
         "claude-opus-4-7" | "claude-opus-4.7" => Some("claude-opus-4.7".to_string()),
         "claude-opus-4-8" | "claude-opus-4.8" => Some("claude-opus-4.8".to_string()),
+        // Kiro 侧 ID 为点号形式 claude-fable-5.1（实测 claude-fable-5-1 / claude-fable-5 均被上游拒绝）
+        // 目前 Kiro 仅上线 5.1 一个 Fable 版本，故与 haiku 分支一致采用无条件映射
+        model if model.contains("fable") => Some("claude-fable-5.1".to_string()),
         model if model.contains("haiku") => Some("claude-haiku-4.5".to_string()),
         _ => None,
     }
@@ -64,12 +67,12 @@ pub fn map_model(model: &str) -> Option<String> {
 ///
 /// 复用 `map_model` 的映射逻辑，确保窗口大小判断与模型映射一致。
 /// Kiro 于 2026-03-24 将 Opus 4.6 和 Sonnet 4.6 升级至 1M 上下文；
-/// Opus 4.7、Opus 4.8、Sonnet 5、Opus 5 与 Opus 5.5 同样使用 1M 上下文。
+/// Opus 4.7、Opus 4.8、Sonnet 5、Opus 5、Opus 5.5 与 Fable 5.1 同样使用 1M 上下文。
 pub fn get_context_window_size(model: &str) -> i32 {
     match map_model(model).as_deref() {
         Some(
             "claude-sonnet-4.6" | "claude-sonnet-5" | "claude-opus-4.6" | "claude-opus-4.7"
-            | "claude-opus-4.8" | "claude-opus-5" | "claude-opus-5.5",
+            | "claude-opus-4.8" | "claude-opus-5" | "claude-opus-5.5" | "claude-fable-5.1",
         ) => 1_000_000,
         _ => 200_000,
     }
@@ -286,7 +289,11 @@ fn process_message_content(
                         }
                         "tool_result" => {
                             if let Some(tool_use_id) = block.tool_use_id {
-                                let result_content = extract_tool_result_content(&block.content);
+                                // tool_result 内容中可能夹带 image 块（例如读取图片文件的工具），
+                                // 需一并提取，否则图片会被静默丢弃
+                                let (result_content, result_images) =
+                                    extract_tool_result_content(&block.content);
+                                images.extend(result_images);
                                 let is_error = block.is_error.unwrap_or(false);
 
                                 let mut result = if is_error {
@@ -315,7 +322,7 @@ fn process_message_content(
 }
 
 /// 从 media_type 获取图片格式
-fn get_image_format(media_type: &str) -> Option<String> {
+pub(super) fn get_image_format(media_type: &str) -> Option<String> {
     match media_type {
         "image/jpeg" => Some("jpeg".to_string()),
         "image/png" => Some("png".to_string()),
@@ -769,6 +776,31 @@ mod tests {
         }
         assert_eq!(get_context_window_size("claude-opus-5-5"), 1_000_000);
         // opus-5 不应被 5.5 分支吞掉
+        assert_eq!(
+            map_model("claude-opus-5"),
+            Some("claude-opus-5".to_string())
+        );
+    }
+
+    #[test]
+    fn test_map_model_fable_5_1() {
+        // Anthropic 侧连字符形式（客户端实际发送的名字）
+        assert_eq!(
+            map_model("claude-fable-5-1"),
+            Some("claude-fable-5.1".to_string())
+        );
+        // Kiro 侧点号形式
+        assert_eq!(
+            map_model("claude-fable-5.1"),
+            Some("claude-fable-5.1".to_string())
+        );
+        // thinking 后缀不影响映射
+        assert_eq!(
+            map_model("claude-fable-5-1-thinking"),
+            Some("claude-fable-5.1".to_string())
+        );
+        assert_eq!(get_context_window_size("claude-fable-5-1"), 1_000_000);
+        // fable 分支不应影响其他系列
         assert_eq!(
             map_model("claude-opus-5"),
             Some("claude-opus-5".to_string())
@@ -1270,5 +1302,49 @@ mod tests {
             }
         }
         assert!(found_tool_use, "合并后的 assistant 消息应包含 tool_use");
+    }
+
+    #[test]
+    fn test_tool_result_images_forwarded_to_current_message() {
+        use crate::interface::http::anthropic::dto::Message as AnthropicMessage;
+
+        let req = MessagesRequest {
+            model: "claude-sonnet-4-5-20250929".to_string(),
+            max_tokens: 1024,
+            messages: vec![
+                AnthropicMessage {
+                    role: "user".to_string(),
+                    content: serde_json::json!("Take a screenshot"),
+                },
+                AnthropicMessage {
+                    role: "assistant".to_string(),
+                    content: serde_json::json!([
+                        {"type": "tool_use", "id": "toolu_img", "name": "screenshot", "input": {}}
+                    ]),
+                },
+                AnthropicMessage {
+                    role: "user".to_string(),
+                    content: serde_json::json!([
+                        {"type": "tool_result", "tool_use_id": "toolu_img", "content": [
+                            {"type": "text", "text": "captured"},
+                            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}}
+                        ]}
+                    ]),
+                },
+            ],
+            stream: false,
+            system: None,
+            tools: None,
+            tool_choice: None,
+            thinking: None,
+            output_config: None,
+            metadata: None,
+        };
+
+        let state = convert_request(&req).unwrap().conversation_state;
+        let images = &state.current_message.user_input_message.images;
+        assert_eq!(images.len(), 1, "tool_result 中的图片不应被丢弃");
+        assert_eq!(images[0].format, "png");
+        assert_eq!(images[0].source.bytes, "AAAA");
     }
 }

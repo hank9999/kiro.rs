@@ -679,6 +679,7 @@ fn override_thinking_from_model_name(payload: &mut MessagesRequest) {
                 | "claude-sonnet-5"
                 | "claude-opus-5"
                 | "claude-opus-5.5"
+                | "claude-fable-5.1"
         )
     );
 
@@ -915,6 +916,7 @@ mod tests {
             "claude-sonnet-5-thinking",
             "claude-opus-5-thinking",
             "claude-opus-5-5-thinking",
+            "claude-fable-5-1-thinking",
         ] {
             let mut request = empty_request();
             request.model = model.to_string();

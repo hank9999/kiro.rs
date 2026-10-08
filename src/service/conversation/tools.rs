@@ -11,8 +11,10 @@ use std::collections::HashMap;
 
 use sha2::{Digest, Sha256};
 
-use crate::domain::request::conversation::Message;
+use crate::domain::request::conversation::{KiroImage, Message};
 use crate::domain::request::tool::{InputSchema, Tool, ToolResult, ToolSpecification};
+
+use super::converter::get_image_format;
 
 /// 追加到 Write 工具 description 末尾的内容
 pub(super) const WRITE_TOOL_DESCRIPTION_SUFFIX: &str = "- IMPORTANT: If the content to write exceeds 150 lines, you MUST only write the first 50 lines using this tool, then use `Edit` tool to append the remaining content in chunks of no more than 50 lines each. If needed, leave a unique placeholder to help append content. Do NOT attempt to write all content at once.";
@@ -120,21 +122,46 @@ pub(super) fn create_placeholder_tool(name: &str) -> Tool {
 }
 
 /// 提取 tool_result 内容
-pub(super) fn extract_tool_result_content(content: &Option<serde_json::Value>) -> String {
-    match content {
+///
+/// 返回 (文本内容, 图片列表)。
+///
+/// tool_result 的 content 数组里除 text 块外，还可能包含 image 块——
+/// 例如读取图片文件、渲染 PDF 页、浏览器截图这类工具的返回。Kiro 的
+/// ToolResult 结构只承载文本，故此处把 image 块单独提出来，由调用方
+/// 合并进 UserInputMessage.images 一起上送，避免图片被静默丢弃。
+pub(super) fn extract_tool_result_content(
+    content: &Option<serde_json::Value>,
+) -> (String, Vec<KiroImage>) {
+    let mut images = Vec::new();
+    let text = match content {
         Some(serde_json::Value::String(s)) => s.clone(),
         Some(serde_json::Value::Array(arr)) => {
             let mut parts = Vec::new();
             for item in arr {
                 if let Some(text) = item.get("text").and_then(|v| v.as_str()) {
                     parts.push(text.to_string());
+                    continue;
+                }
+                // 形如 {"type":"image","source":{"type":"base64","media_type":"image/png","data":"..."}}
+                if item.get("type").and_then(|v| v.as_str()) == Some("image")
+                    && let Some(source) = item.get("source")
+                {
+                    let media_type = source
+                        .get("media_type")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default();
+                    let data = source.get("data").and_then(|v| v.as_str());
+                    if let (Some(format), Some(data)) = (get_image_format(media_type), data) {
+                        images.push(KiroImage::from_base64(format, data));
+                    }
                 }
             }
             parts.join("\n")
         }
         Some(v) => v.to_string(),
         None => String::new(),
-    }
+    };
+    (text, images)
 }
 
 /// 验证并过滤 tool_use/tool_result 配对
@@ -631,7 +658,9 @@ mod tests {
     #[test]
     fn test_extract_tool_result_content_string() {
         let content = Some(serde_json::json!("text result"));
-        assert_eq!(extract_tool_result_content(&content), "text result");
+        let (text, images) = extract_tool_result_content(&content);
+        assert_eq!(text, "text result");
+        assert!(images.is_empty());
     }
 
     #[test]
@@ -640,12 +669,31 @@ mod tests {
             {"type": "text", "text": "first"},
             {"type": "text", "text": "second"},
         ]));
-        assert_eq!(extract_tool_result_content(&content), "first\nsecond");
+        let (text, images) = extract_tool_result_content(&content);
+        assert_eq!(text, "first\nsecond");
+        assert!(images.is_empty());
+    }
+
+    #[test]
+    fn test_extract_tool_result_content_keeps_images() {
+        let content = Some(serde_json::json!([
+            {"type": "text", "text": "screenshot"},
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}},
+            {"type": "image", "source": {"type": "base64", "media_type": "image/bmp", "data": "BBBB"}},
+        ]));
+        let (text, images) = extract_tool_result_content(&content);
+        assert_eq!(text, "screenshot");
+        // 不支持的 media_type 被跳过，与顶层 image 块的处理一致
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0].format, "png");
+        assert_eq!(images[0].source.bytes, "AAAA");
     }
 
     #[test]
     fn test_extract_tool_result_content_none() {
-        assert_eq!(extract_tool_result_content(&None), "");
+        let (text, images) = extract_tool_result_content(&None);
+        assert_eq!(text, "");
+        assert!(images.is_empty());
     }
 
     #[test]

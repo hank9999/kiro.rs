@@ -10,9 +10,27 @@ use super::dto::Model;
 ///
 /// 每次调用都会重新构造一份 owned `Vec<Model>`，避免 `Lazy` 的 `Send + Sync` 噪音
 /// 也避免与 axum `Json` 共享所有权时的不必要约束。
-/// 列表本身只有 20 项，重复构造的代价远低于运行时 lock。
+/// 列表本身只有 22 项，重复构造的代价远低于运行时 lock。
 pub fn supported_models() -> Vec<Model> {
     vec![
+        Model {
+            id: "claude-fable-5-1".to_string(),
+            object: "model".to_string(),
+            created: 1756684800, // Sep 1, 2026
+            owned_by: "anthropic".to_string(),
+            display_name: "Claude Fable 5.1".to_string(),
+            model_type: "chat".to_string(),
+            max_tokens: 128_000,
+        },
+        Model {
+            id: "claude-fable-5-1-thinking".to_string(),
+            object: "model".to_string(),
+            created: 1756684800, // Sep 1, 2026
+            owned_by: "anthropic".to_string(),
+            display_name: "Claude Fable 5.1 (Thinking)".to_string(),
+            model_type: "chat".to_string(),
+            max_tokens: 128_000,
+        },
         Model {
             id: "claude-opus-5-5".to_string(),
             object: "model".to_string(),
@@ -206,6 +224,8 @@ mod tests {
         let models = supported_models();
         let ids: HashSet<&str> = models.iter().map(|m| m.id.as_str()).collect();
         for expected in [
+            "claude-fable-5-1",
+            "claude-fable-5-1-thinking",
             "claude-opus-5-5",
             "claude-opus-5-5-thinking",
             "claude-opus-5",
@@ -235,23 +255,25 @@ mod tests {
     fn supported_models_preserves_order() {
         let models = supported_models();
         let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
-        assert_eq!(ids[0], "claude-opus-5-5");
-        assert_eq!(ids[2], "claude-opus-5");
-        assert_eq!(ids[4], "claude-sonnet-5");
-        assert_eq!(ids[6], "claude-opus-4-8");
-        assert_eq!(ids[8], "claude-opus-4-7");
-        assert_eq!(ids[10], "claude-opus-4-6");
-        assert_eq!(ids[12], "claude-sonnet-4-6");
-        assert_eq!(ids[14], "claude-opus-4-5-20251101");
-        assert_eq!(ids[18], "claude-haiku-4-5-20251001");
-        assert_eq!(ids.len(), 20);
+        assert_eq!(ids[0], "claude-fable-5-1");
+        assert_eq!(ids[2], "claude-opus-5-5");
+        assert_eq!(ids[4], "claude-opus-5");
+        assert_eq!(ids[6], "claude-sonnet-5");
+        assert_eq!(ids[8], "claude-opus-4-8");
+        assert_eq!(ids[10], "claude-opus-4-7");
+        assert_eq!(ids[12], "claude-opus-4-6");
+        assert_eq!(ids[14], "claude-sonnet-4-6");
+        assert_eq!(ids[16], "claude-opus-4-5-20251101");
+        assert_eq!(ids[20], "claude-haiku-4-5-20251001");
+        assert_eq!(ids.len(), 22);
     }
 
     #[test]
     fn supported_models_have_expected_metadata() {
         for m in supported_models() {
             assert_eq!(m.model_type, "chat", "model={}", m.id);
-            let expected_max_tokens = if m.id.starts_with("claude-opus-5")
+            let expected_max_tokens = if m.id.starts_with("claude-fable-5")
+                || m.id.starts_with("claude-opus-5")
                 || m.id.starts_with("claude-sonnet-5")
                 || m.id.starts_with("claude-opus-4-8")
             {
