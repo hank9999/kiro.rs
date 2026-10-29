@@ -677,6 +677,7 @@ fn override_thinking_from_model_name(payload: &mut MessagesRequest) {
                 | "claude-opus-4.7"
                 | "claude-opus-4.8"
                 | "claude-sonnet-5"
+                | "claude-sonnet-5.5"
                 | "claude-opus-5"
                 | "claude-opus-5.5"
                 | "claude-fable-5.1"
@@ -914,6 +915,7 @@ mod tests {
             "claude-opus-4-7-thinking",
             "claude-opus-4-8-thinking",
             "claude-sonnet-5-thinking",
+            "claude-sonnet-5-5-thinking",
             "claude-opus-5-thinking",
             "claude-opus-5-5-thinking",
             "claude-fable-5-1-thinking",

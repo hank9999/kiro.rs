@@ -432,6 +432,7 @@ RUST_LOG=debug ./target/release/kiro-rs
 
 | Anthropic 模型 | Kiro 模型 |
 |----------------|-----------|
+| `claude-sonnet-5-5` / `claude-sonnet-5.5` | `claude-sonnet-5.5` |
 | `claude-sonnet-5` | `claude-sonnet-5` |
 | `claude-sonnet-4-6` / `claude-sonnet-4.6` | `claude-sonnet-4.6` |
 | `claude-sonnet-4-5[-20250929]` / `claude-sonnet-4.5[-20250929]` | `claude-sonnet-4.5` |

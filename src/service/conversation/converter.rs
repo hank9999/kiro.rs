@@ -40,6 +40,7 @@ pub fn map_model(model: &str) -> Option<String> {
         .unwrap_or(&model_lower);
 
     match model_base {
+        "claude-sonnet-5-5" | "claude-sonnet-5.5" => Some("claude-sonnet-5.5".to_string()),
         "claude-sonnet-5" => Some("claude-sonnet-5".to_string()),
         "claude-sonnet-4-6" | "claude-sonnet-4.6" => Some("claude-sonnet-4.6".to_string()),
         "claude-sonnet-4-5"
@@ -67,12 +68,13 @@ pub fn map_model(model: &str) -> Option<String> {
 ///
 /// 复用 `map_model` 的映射逻辑，确保窗口大小判断与模型映射一致。
 /// Kiro 于 2026-03-24 将 Opus 4.6 和 Sonnet 4.6 升级至 1M 上下文；
-/// Opus 4.7、Opus 4.8、Sonnet 5、Opus 5、Opus 5.5 与 Fable 5.1 同样使用 1M 上下文。
+/// Opus 4.7、Opus 4.8、Sonnet 5、Sonnet 5.5、Opus 5、Opus 5.5 与 Fable 5.1 同样使用 1M 上下文。
 pub fn get_context_window_size(model: &str) -> i32 {
     match map_model(model).as_deref() {
         Some(
-            "claude-sonnet-4.6" | "claude-sonnet-5" | "claude-opus-4.6" | "claude-opus-4.7"
-            | "claude-opus-4.8" | "claude-opus-5" | "claude-opus-5.5" | "claude-fable-5.1",
+            "claude-sonnet-4.6" | "claude-sonnet-5" | "claude-sonnet-5.5" | "claude-opus-4.6"
+            | "claude-opus-4.7" | "claude-opus-4.8" | "claude-opus-5" | "claude-opus-5.5"
+            | "claude-fable-5.1",
         ) => 1_000_000,
         _ => 200_000,
     }
@@ -750,6 +752,27 @@ mod tests {
         assert_eq!(
             map_model("claude-sonnet-4-5-20250929"),
             Some("claude-sonnet-4.5".to_string())
+        );
+    }
+
+    #[test]
+    fn test_map_model_sonnet_5_5() {
+        for name in [
+            "claude-sonnet-5-5",
+            "claude-sonnet-5.5",
+            "claude-sonnet-5-5-thinking",
+        ] {
+            assert_eq!(
+                map_model(name),
+                Some("claude-sonnet-5.5".to_string()),
+                "{name} should map to claude-sonnet-5.5"
+            );
+        }
+        assert_eq!(get_context_window_size("claude-sonnet-5-5"), 1_000_000);
+        // sonnet-5 不应被 5.5 分支吞掉
+        assert_eq!(
+            map_model("claude-sonnet-5"),
+            Some("claude-sonnet-5".to_string())
         );
     }
 
