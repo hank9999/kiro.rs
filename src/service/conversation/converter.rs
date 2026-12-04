@@ -40,14 +40,20 @@ pub fn map_model(model: &str) -> Option<String> {
         .unwrap_or(&model_lower);
 
     match model_base {
-        "claude-sonnet-5-5" | "claude-sonnet-5.5" => Some("claude-sonnet-5.5".to_string()),
+        "claude-sonnet-5-5"
+        | "claude-sonnet-5.5"
+        | "claude-sonnet-5-5-20260928"
+        | "claude-sonnet-5.5-20260928" => Some("claude-sonnet-5.5".to_string()),
         "claude-sonnet-5" => Some("claude-sonnet-5".to_string()),
         "claude-sonnet-4-6" | "claude-sonnet-4.6" => Some("claude-sonnet-4.6".to_string()),
         "claude-sonnet-4-5"
         | "claude-sonnet-4.5"
         | "claude-sonnet-4-5-20250929"
         | "claude-sonnet-4.5-20250929" => Some("claude-sonnet-4.5".to_string()),
-        "claude-opus-5-5" | "claude-opus-5.5" => Some("claude-opus-5.5".to_string()),
+        "claude-opus-5-5"
+        | "claude-opus-5.5"
+        | "claude-opus-5-5-20260922"
+        | "claude-opus-5.5-20260922" => Some("claude-opus-5.5".to_string()),
         "claude-opus-5" => Some("claude-opus-5".to_string()),
         "claude-opus-4-5"
         | "claude-opus-4.5"
@@ -760,6 +766,8 @@ mod tests {
         for name in [
             "claude-sonnet-5-5",
             "claude-sonnet-5.5",
+            "claude-sonnet-5-5-20260928",
+            "claude-sonnet-5.5-20260928",
             "claude-sonnet-5-5-thinking",
         ] {
             assert_eq!(
@@ -798,6 +806,8 @@ mod tests {
         for name in [
             "claude-opus-5-5",
             "claude-opus-5.5",
+            "claude-opus-5-5-20260922",
+            "claude-opus-5.5-20260922",
             "claude-opus-5-5-thinking",
         ] {
             assert_eq!(
