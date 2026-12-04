@@ -187,7 +187,7 @@ pub fn convert_request(req: &MessagesRequest) -> Result<ConversionResult, Conver
 
     // 5. 处理最后一条消息作为 current_message（经过 prefill 预处理，末尾必为 user）
     let last_message = messages.last().unwrap();
-    let (text_content, images, tool_results) = process_message_content(&last_message.content)?;
+    let (text_content, raw_images, tool_results) = process_message_content(&last_message.content)?;
 
     // 6. 转换工具定义（超长名称自动缩短并记录映射）
     let mut tool_name_map = HashMap::new();
@@ -197,13 +197,25 @@ pub fn convert_request(req: &MessagesRequest) -> Result<ConversionResult, Conver
     let mut history = build_history(req, messages, &model_id, &mut tool_name_map)?;
 
     // 8. 验证并过滤 tool_use/tool_result 配对
-    // 移除孤立的 tool_result（没有对应的 tool_use）
+    // 移除孤立或重复的 tool_result，并同步过滤其附带的图片
     // 同时返回孤立的 tool_use_id 集合，用于后续清理
-    let (validated_tool_results, orphaned_tool_use_ids) =
-        validate_tool_pairing(&history, &tool_results);
+    let pairing = validate_tool_pairing(&history, &tool_results);
+    let validated_tool_results: Vec<ToolResult> = tool_results
+        .into_iter()
+        .zip(&pairing.kept_mask)
+        .filter_map(|(result, &kept)| kept.then_some(result))
+        .collect();
+    let images: Vec<KiroImage> = raw_images
+        .into_iter()
+        .filter_map(|item| {
+            item.tool_result_index
+                .is_none_or(|idx| pairing.kept_mask[idx])
+                .then_some(item.image)
+        })
+        .collect();
 
     // 9. 从历史中移除孤立的 tool_use（Kiro API 要求 tool_use 必须有对应的 tool_result）
-    remove_orphaned_tool_uses(&mut history, &orphaned_tool_use_ids);
+    remove_orphaned_tool_uses(&mut history, &pairing.orphaned_tool_use_ids);
 
     // 10. 收集历史中使用的工具名称，为缺失的工具生成占位符定义
     // Kiro API 要求：历史消息中引用的工具必须在 tools 列表中有定义
@@ -267,10 +279,17 @@ fn determine_chat_trigger_type(_req: &MessagesRequest) -> String {
     "MANUAL".to_string()
 }
 
+/// 从消息内容块中提取出的图片及其来源归属
+struct ExtractedImage {
+    /// 来源 `tool_result` 在同消息 `tool_results` 列表中的下标；`None` 表示顶层 `image` 块
+    tool_result_index: Option<usize>,
+    image: KiroImage,
+}
+
 /// 处理消息内容，提取文本、图片和工具结果
 fn process_message_content(
     content: &serde_json::Value,
-) -> Result<(String, Vec<KiroImage>, Vec<ToolResult>), ConversionError> {
+) -> Result<(String, Vec<ExtractedImage>, Vec<ToolResult>), ConversionError> {
     let mut text_parts = Vec::new();
     let mut images = Vec::new();
     let mut tool_results = Vec::new();
@@ -292,16 +311,25 @@ fn process_message_content(
                             if let Some(source) = block.source
                                 && let Some(format) = get_image_format(&source.media_type)
                             {
-                                images.push(KiroImage::from_base64(format, source.data));
+                                images.push(ExtractedImage {
+                                    tool_result_index: None,
+                                    image: KiroImage::from_base64(format, source.data),
+                                });
                             }
                         }
                         "tool_result" => {
                             if let Some(tool_use_id) = block.tool_use_id {
                                 // tool_result 内容中可能夹带 image 块（例如读取图片文件的工具），
-                                // 需一并提取，否则图片会被静默丢弃
+                                // 需一并提取并记录所属下标，以便配对过滤时同步丢弃无效结果的图片
                                 let (result_content, result_images) =
                                     extract_tool_result_content(&block.content);
-                                images.extend(result_images);
+                                let tool_result_idx = tool_results.len();
+                                images.extend(result_images.into_iter().map(|image| {
+                                    ExtractedImage {
+                                        tool_result_index: Some(tool_result_idx),
+                                        image,
+                                    }
+                                }));
                                 let is_error = block.is_error.unwrap_or(false);
 
                                 let mut result = if is_error {
@@ -489,7 +517,7 @@ fn merge_user_messages(
         if !text.is_empty() {
             content_parts.push(text);
         }
-        all_images.extend(images);
+        all_images.extend(images.into_iter().map(|item| item.image));
         all_tool_results.extend(tool_results);
     }
 
@@ -1172,7 +1200,7 @@ mod tests {
         );
     }
 
-    // validate_tool_pairing 的 6 个函数级单测已迁至 src/service/conversation/tools.rs
+    // validate_tool_pairing 的 7 个函数级单测已迁至 src/service/conversation/tools.rs
 
     #[test]
     fn test_convert_assistant_message_tool_use_only() {
@@ -1388,5 +1416,284 @@ mod tests {
         assert_eq!(images.len(), 1, "tool_result 中的图片不应被丢弃");
         assert_eq!(images[0].format, "png");
         assert_eq!(images[0].source.bytes, "AAAA");
+    }
+
+    fn make_image_block(data: &str) -> serde_json::Value {
+        serde_json::json!({
+            "type": "image",
+            "source": {"type": "base64", "media_type": "image/png", "data": data}
+        })
+    }
+
+    fn make_tool_result_with_image(tool_use_id: &str, text: &str, data: &str) -> serde_json::Value {
+        serde_json::json!({
+            "type": "tool_result",
+            "tool_use_id": tool_use_id,
+            "content": [
+                {"type": "text", "text": text},
+                make_image_block(data)
+            ]
+        })
+    }
+
+    fn make_request_with_messages(
+        messages: Vec<crate::interface::http::anthropic::dto::Message>,
+    ) -> MessagesRequest {
+        MessagesRequest {
+            model: "claude-sonnet-4-5-20250929".to_string(),
+            max_tokens: 1024,
+            messages,
+            stream: false,
+            system: None,
+            tools: None,
+            tool_choice: None,
+            thinking: None,
+            output_config: None,
+            metadata: None,
+        }
+    }
+
+    #[test]
+    fn test_orphaned_tool_result_images_dropped() {
+        use crate::interface::http::anthropic::dto::Message as AnthropicMessage;
+
+        let req = make_request_with_messages(vec![
+            AnthropicMessage {
+                role: "user".to_string(),
+                content: serde_json::json!("Hello"),
+            },
+            AnthropicMessage {
+                role: "assistant".to_string(),
+                content: serde_json::json!("Hi"),
+            },
+            AnthropicMessage {
+                role: "user".to_string(),
+                content: serde_json::json!([make_tool_result_with_image(
+                    "toolu_orphan",
+                    "stale screenshot",
+                    "ORPHAN_IMG"
+                )]),
+            },
+        ]);
+
+        let state = convert_request(&req).unwrap().conversation_state;
+        let current = &state.current_message.user_input_message;
+        assert!(current.user_input_message_context.tool_results.is_empty());
+        assert!(
+            current.images.is_empty(),
+            "孤立 tool_result 携带的图片应一并丢弃"
+        );
+    }
+
+    #[test]
+    fn test_duplicate_history_tool_result_images_dropped() {
+        use crate::interface::http::anthropic::dto::Message as AnthropicMessage;
+
+        let req = make_request_with_messages(vec![
+            AnthropicMessage {
+                role: "user".to_string(),
+                content: serde_json::json!("Take a screenshot"),
+            },
+            AnthropicMessage {
+                role: "assistant".to_string(),
+                content: serde_json::json!([
+                    {"type": "tool_use", "id": "toolu_1", "name": "screenshot", "input": {}}
+                ]),
+            },
+            AnthropicMessage {
+                role: "user".to_string(),
+                content: serde_json::json!([make_tool_result_with_image(
+                    "toolu_1", "first", "HIST_IMG"
+                )]),
+            },
+            AnthropicMessage {
+                role: "assistant".to_string(),
+                content: serde_json::json!("Got it"),
+            },
+            AnthropicMessage {
+                role: "user".to_string(),
+                content: serde_json::json!([make_tool_result_with_image(
+                    "toolu_1",
+                    "duplicate",
+                    "DUP_IMG"
+                )]),
+            },
+        ]);
+
+        let state = convert_request(&req).unwrap().conversation_state;
+        let current = &state.current_message.user_input_message;
+        assert!(current.user_input_message_context.tool_results.is_empty());
+        assert!(
+            current.images.is_empty(),
+            "历史中已配对的重复 tool_result 携带的图片应一并丢弃"
+        );
+    }
+
+    #[test]
+    fn test_duplicate_same_message_tool_result_keeps_first_images_only() {
+        use crate::interface::http::anthropic::dto::Message as AnthropicMessage;
+
+        // 场景 A：同消息内两次同 ID 均带图，只保留首次的图片
+        let req_both_images = make_request_with_messages(vec![
+            AnthropicMessage {
+                role: "user".to_string(),
+                content: serde_json::json!("Take a screenshot"),
+            },
+            AnthropicMessage {
+                role: "assistant".to_string(),
+                content: serde_json::json!([
+                    {"type": "tool_use", "id": "toolu_1", "name": "screenshot", "input": {}}
+                ]),
+            },
+            AnthropicMessage {
+                role: "user".to_string(),
+                content: serde_json::json!([
+                    make_tool_result_with_image("toolu_1", "first", "FIRST_IMG"),
+                    make_tool_result_with_image("toolu_1", "second", "SECOND_IMG"),
+                ]),
+            },
+        ]);
+
+        let state = convert_request(&req_both_images)
+            .unwrap()
+            .conversation_state;
+        let current = &state.current_message.user_input_message;
+        assert_eq!(current.user_input_message_context.tool_results.len(), 1);
+        let bytes: Vec<&str> = current
+            .images
+            .iter()
+            .map(|img| img.source.bytes.as_str())
+            .collect();
+        assert_eq!(bytes, vec!["FIRST_IMG"]);
+
+        // 场景 B：首次无图、二次带图，二次的图片也必须丢弃
+        let req_second_only = make_request_with_messages(vec![
+            AnthropicMessage {
+                role: "user".to_string(),
+                content: serde_json::json!("Take a screenshot"),
+            },
+            AnthropicMessage {
+                role: "assistant".to_string(),
+                content: serde_json::json!([
+                    {"type": "tool_use", "id": "toolu_1", "name": "screenshot", "input": {}}
+                ]),
+            },
+            AnthropicMessage {
+                role: "user".to_string(),
+                content: serde_json::json!([
+                    {"type": "tool_result", "tool_use_id": "toolu_1", "content": "text only"},
+                    make_tool_result_with_image("toolu_1", "second", "SECOND_IMG"),
+                ]),
+            },
+        ]);
+
+        let state = convert_request(&req_second_only)
+            .unwrap()
+            .conversation_state;
+        let current = &state.current_message.user_input_message;
+        assert_eq!(current.user_input_message_context.tool_results.len(), 1);
+        assert!(
+            current.images.is_empty(),
+            "首次无图而二次带图时，被过滤的二次图片不应残留"
+        );
+    }
+
+    #[test]
+    fn test_mixed_tool_result_and_direct_images_preserve_order() {
+        use crate::interface::http::anthropic::dto::Message as AnthropicMessage;
+
+        let req = make_request_with_messages(vec![
+            AnthropicMessage {
+                role: "user".to_string(),
+                content: serde_json::json!("Check images"),
+            },
+            AnthropicMessage {
+                role: "assistant".to_string(),
+                content: serde_json::json!([
+                    {"type": "tool_use", "id": "toolu_ok", "name": "screenshot", "input": {}}
+                ]),
+            },
+            AnthropicMessage {
+                role: "user".to_string(),
+                content: serde_json::json!([
+                    make_image_block("DIRECT_BEFORE"),
+                    make_tool_result_with_image("toolu_orphan", "orphan", "ORPHAN_IMG"),
+                    make_tool_result_with_image("toolu_ok", "ok", "VALID_IMG"),
+                    make_image_block("DIRECT_AFTER"),
+                ]),
+            },
+        ]);
+
+        let state = convert_request(&req).unwrap().conversation_state;
+        let current = &state.current_message.user_input_message;
+        assert_eq!(current.user_input_message_context.tool_results.len(), 1);
+        assert_eq!(
+            current.user_input_message_context.tool_results[0].tool_use_id,
+            "toolu_ok"
+        );
+        let bytes: Vec<&str> = current
+            .images
+            .iter()
+            .map(|img| img.source.bytes.as_str())
+            .collect();
+        assert_eq!(bytes, vec!["DIRECT_BEFORE", "VALID_IMG", "DIRECT_AFTER"]);
+    }
+
+    #[test]
+    fn test_history_tool_result_images_preserved_in_order() {
+        use crate::interface::http::anthropic::dto::Message as AnthropicMessage;
+
+        // 连续两条历史 user 消息合并时，tool_result 图片和顶层图片应按原序保留
+        let req = make_request_with_messages(vec![
+            AnthropicMessage {
+                role: "user".to_string(),
+                content: serde_json::json!("Start"),
+            },
+            AnthropicMessage {
+                role: "assistant".to_string(),
+                content: serde_json::json!([
+                    {"type": "tool_use", "id": "toolu_1", "name": "screenshot", "input": {}}
+                ]),
+            },
+            AnthropicMessage {
+                role: "user".to_string(),
+                content: serde_json::json!([
+                    make_tool_result_with_image("toolu_1", "shot", "HIST_TOOL_IMG"),
+                    make_image_block("HIST_USER_IMG_1"),
+                ]),
+            },
+            AnthropicMessage {
+                role: "user".to_string(),
+                content: serde_json::json!([make_image_block("HIST_USER_IMG_2")]),
+            },
+            AnthropicMessage {
+                role: "assistant".to_string(),
+                content: serde_json::json!("Noted"),
+            },
+            AnthropicMessage {
+                role: "user".to_string(),
+                content: serde_json::json!("Follow up"),
+            },
+        ]);
+
+        let state = convert_request(&req).unwrap().conversation_state;
+        let merged_history_user = state
+            .history
+            .iter()
+            .find_map(|msg| match msg {
+                Message::User(u) if !u.user_input_message.images.is_empty() => Some(u),
+                _ => None,
+            })
+            .expect("历史中应存在包含图片的 user 消息");
+        let bytes: Vec<&str> = merged_history_user
+            .user_input_message
+            .images
+            .iter()
+            .map(|img| img.source.bytes.as_str())
+            .collect();
+        assert_eq!(
+            bytes,
+            vec!["HIST_TOOL_IMG", "HIST_USER_IMG_1", "HIST_USER_IMG_2"]
+        );
     }
 }

@@ -7,7 +7,7 @@
 //! - `validate_tool_pairing` —— 校验当前消息与历史中 tool_use/tool_result 配对
 //! - `remove_orphaned_tool_uses` —— 历史里清掉无对应 tool_result 的 tool_use
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use sha2::{Digest, Sha256};
 
@@ -164,23 +164,29 @@ pub(super) fn extract_tool_result_content(
     (text, images)
 }
 
-/// 验证并过滤 tool_use/tool_result 配对
+/// `validate_tool_pairing` 的校验结果
+pub(super) struct ToolPairingResult {
+    /// 与输入 `tool_results` 等长的保留掩码，`kept_mask[i] == true` 表示第 `i` 条应保留
+    pub kept_mask: Vec<bool>,
+    /// 历史中找不到对应 tool_result 的孤立 tool_use_id 集合
+    pub orphaned_tool_use_ids: HashSet<String>,
+}
+
+/// 校验 tool_use/tool_result 配对
 ///
-/// 收集所有 tool_use_id，验证 tool_result 是否匹配。
-/// 静默跳过孤立的 tool_use 和 tool_result，输出警告日志。
+/// 收集所有 tool_use_id，校验当前消息中的 tool_result 是否匹配，
+/// 对孤立或重复的 tool_result 以及孤立的 tool_use 输出警告日志。
 ///
 /// # Arguments
 /// * `history` - 历史消息引用
 /// * `tool_results` - 当前消息中的 tool_result 列表
 ///
 /// # Returns
-/// 元组：(经过验证和过滤后的 tool_result 列表, 孤立的 tool_use_id 集合)
+/// [`ToolPairingResult`]：包含与 `tool_results` 等长的保留掩码和孤立的 tool_use_id 集合
 pub(super) fn validate_tool_pairing(
     history: &[Message],
     tool_results: &[ToolResult],
-) -> (Vec<ToolResult>, std::collections::HashSet<String>) {
-    use std::collections::HashSet;
-
+) -> ToolPairingResult {
     let mut all_tool_use_ids: HashSet<String> = HashSet::new();
     let mut history_tool_result_ids: HashSet<String> = HashSet::new();
 
@@ -210,12 +216,12 @@ pub(super) fn validate_tool_pairing(
         .cloned()
         .collect();
 
-    let mut filtered_results = Vec::new();
+    let mut kept_mask = vec![false; tool_results.len()];
 
-    for result in tool_results {
+    for (idx, result) in tool_results.iter().enumerate() {
         if unpaired_tool_use_ids.contains(&result.tool_use_id) {
-            filtered_results.push(result.clone());
             unpaired_tool_use_ids.remove(&result.tool_use_id);
+            kept_mask[idx] = true;
         } else if all_tool_use_ids.contains(&result.tool_use_id) {
             // tool_use 存在但已经在历史中配对过了，这是重复的 tool_result
             tracing::warn!(
@@ -237,7 +243,10 @@ pub(super) fn validate_tool_pairing(
         );
     }
 
-    (filtered_results, unpaired_tool_use_ids)
+    ToolPairingResult {
+        kept_mask,
+        orphaned_tool_use_ids: unpaired_tool_use_ids,
+    }
 }
 
 /// 从历史消息中移除孤立的 tool_use
@@ -436,9 +445,13 @@ mod tests {
 
         let tool_results = vec![ToolResult::success("orphan-123", "some result")];
 
-        let (filtered, _) = validate_tool_pairing(&history, &tool_results);
+        let pairing = validate_tool_pairing(&history, &tool_results);
 
-        assert!(filtered.is_empty(), "孤立的 tool_result 应该被过滤");
+        assert_eq!(
+            pairing.kept_mask,
+            vec![false],
+            "孤立的 tool_result 应该被过滤"
+        );
     }
 
     #[test]
@@ -461,10 +474,10 @@ mod tests {
 
         let tool_results: Vec<ToolResult> = vec![];
 
-        let (filtered, orphaned) = validate_tool_pairing(&history, &tool_results);
+        let pairing = validate_tool_pairing(&history, &tool_results);
 
-        assert!(filtered.is_empty());
-        assert!(orphaned.contains("tool-orphan"));
+        assert!(pairing.kept_mask.is_empty());
+        assert!(pairing.orphaned_tool_use_ids.contains("tool-orphan"));
     }
 
     #[test]
@@ -487,11 +500,10 @@ mod tests {
 
         let tool_results = vec![ToolResult::success("tool-1", "file content")];
 
-        let (filtered, orphaned) = validate_tool_pairing(&history, &tool_results);
+        let pairing = validate_tool_pairing(&history, &tool_results);
 
-        assert_eq!(filtered.len(), 1);
-        assert_eq!(filtered[0].tool_use_id, "tool-1");
-        assert!(orphaned.is_empty());
+        assert_eq!(pairing.kept_mask, vec![true]);
+        assert!(pairing.orphaned_tool_use_ids.is_empty());
     }
 
     #[test]
@@ -514,12 +526,11 @@ mod tests {
             ToolResult::success("tool-3", "orphan result"),
         ];
 
-        let (filtered, orphaned) = validate_tool_pairing(&history, &tool_results);
+        let pairing = validate_tool_pairing(&history, &tool_results);
 
-        assert_eq!(filtered.len(), 1);
-        assert_eq!(filtered[0].tool_use_id, "tool-1");
+        assert_eq!(pairing.kept_mask, vec![true, false]);
         // tool-2 是孤立的 tool_use（无 result），tool-3 是孤立的 tool_result
-        assert!(orphaned.contains("tool-2"));
+        assert!(pairing.orphaned_tool_use_ids.contains("tool-2"));
     }
 
     #[test]
@@ -551,10 +562,10 @@ mod tests {
 
         let tool_results: Vec<ToolResult> = vec![];
 
-        let (filtered, orphaned) = validate_tool_pairing(&history, &tool_results);
+        let pairing = validate_tool_pairing(&history, &tool_results);
 
-        assert!(filtered.is_empty());
-        assert!(orphaned.is_empty());
+        assert!(pairing.kept_mask.is_empty());
+        assert!(pairing.orphaned_tool_use_ids.is_empty());
     }
 
     #[test]
@@ -586,9 +597,38 @@ mod tests {
 
         let tool_results = vec![ToolResult::success("tool-1", "file content again")];
 
-        let (filtered, _) = validate_tool_pairing(&history, &tool_results);
+        let pairing = validate_tool_pairing(&history, &tool_results);
 
-        assert!(filtered.is_empty(), "重复的 tool_result 应该被过滤");
+        assert_eq!(
+            pairing.kept_mask,
+            vec![false],
+            "重复的 tool_result 应该被过滤"
+        );
+    }
+
+    #[test]
+    fn test_validate_tool_pairing_duplicate_in_same_message() {
+        let mut assistant_msg = AssistantMessage::new("I'll read the file.");
+        assistant_msg = assistant_msg.with_tool_uses(vec![
+            ToolUseEntry::new("tool-1", "read").with_input(serde_json::json!({})),
+        ]);
+
+        let history = vec![
+            Message::User(HistoryUserMessage::new("Read", "claude-sonnet-4.5")),
+            Message::Assistant(HistoryAssistantMessage {
+                assistant_response_message: assistant_msg,
+            }),
+        ];
+
+        let tool_results = vec![
+            ToolResult::success("tool-1", "first"),
+            ToolResult::success("tool-1", "second"),
+        ];
+
+        let pairing = validate_tool_pairing(&history, &tool_results);
+
+        assert_eq!(pairing.kept_mask, vec![true, false]);
+        assert!(pairing.orphaned_tool_use_ids.is_empty());
     }
 
     #[test]
