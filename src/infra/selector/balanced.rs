@@ -25,8 +25,11 @@ impl CredentialSelector for BalancedSelector {
                 a.stats
                     .success_count
                     .cmp(&b.stats.success_count)
-                    .then_with(|| a.credential.priority.cmp(&b.credential.priority))
-                    .then_with(|| a.id.cmp(&b.id))
+                    .then_with(|| {
+                        a.credential
+                            .selection_sort_key(a.id)
+                            .cmp(&b.credential.selection_sort_key(b.id))
+                    })
             })
             .map(|v| v.id)
     }
@@ -162,5 +165,24 @@ mod tests {
         let candidates = vec![view(1, &c1, &s, &st_low), view(2, &c2, &s, &st_high)];
         // opus 模型应跳过 free，即使 free 的 success_count 更低
         assert_eq!(selector.select(&candidates, Some("opus-4")), Some(2));
+    }
+
+    #[test]
+    fn select_prefers_ephemeral_over_persisted_on_tied_usage_and_priority() {
+        let selector = BalancedSelector::new();
+        let persisted = Credential {
+            priority: 0,
+            ephemeral: false,
+            ..Default::default()
+        };
+        let env_cred = Credential {
+            priority: 0,
+            ephemeral: true,
+            ..Default::default()
+        };
+        let s = enabled();
+        let st = CredentialStatsView { success_count: 0 };
+        let candidates = vec![view(1, &persisted, &s, &st), view(99, &env_cred, &s, &st)];
+        assert_eq!(selector.select(&candidates, None), Some(99));
     }
 }

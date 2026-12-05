@@ -11,7 +11,6 @@ use std::sync::Arc;
 use clap::Parser;
 
 use crate::config::Config;
-use crate::domain::credential::Credential;
 use crate::domain::endpoint::KiroEndpoint;
 use crate::domain::retry::RetryPolicy;
 use crate::infra::endpoint::{EndpointRegistry, IdeEndpoint};
@@ -114,13 +113,7 @@ async fn main() {
             tracing::warn!("KIRO_API_KEY 环境变量已设置但为空，视为未配置");
         } else {
             tracing::info!("检测到 KIRO_API_KEY 环境变量，添加 API Key 凭据（最高优先级）");
-            let api_key_cred = Credential {
-                kiro_api_key: Some(kiro_api_key),
-                auth_method: Some("api_key".to_string()),
-                priority: 0,
-                ..Default::default()
-            };
-            if let Err(e) = pool.add_credential(api_key_cred).await {
+            if let Err(e) = pool.add_ephemeral_api_key(kiro_api_key) {
                 tracing::warn!("添加 KIRO_API_KEY 凭据失败: {}", e);
             }
         }

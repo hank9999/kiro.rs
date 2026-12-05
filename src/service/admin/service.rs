@@ -191,6 +191,7 @@ impl AdminService {
             disabled: false,
             kiro_api_key: req.kiro_api_key,
             endpoint: req.endpoint,
+            ephemeral: false,
         };
 
         let credential_id = self.pool.add_credential(new_cred).await?;

@@ -54,6 +54,7 @@ impl CredentialStore {
 
         // 1. 分配缺失 id
         let mut max_id = 0u64;
+        let mut needs_save = false;
         for c in &creds {
             if let Some(id) = c.id {
                 max_id = max_id.max(id);
@@ -63,6 +64,7 @@ impl CredentialStore {
             if cred.id.is_none() {
                 max_id += 1;
                 cred.id = Some(max_id);
+                needs_save = true;
             }
         }
 
@@ -71,15 +73,12 @@ impl CredentialStore {
         for cred in &mut creds {
             if cred.machine_id.is_none() && config.kiro.machine_id.is_none() {
                 cred.machine_id = Some(resolver.resolve(cred, &config));
+                needs_save = true;
             }
         }
 
-        // 3. 仅多格式回写补齐结果
-        if is_multiple {
-            file.save(&creds, true)?;
-        }
-
-        // 4. 拒绝重复 id（避免后续 HashMap 静默覆盖凭据，导致 refresh_token 丢失）
+        // 3. 拒绝重复 id（避免后续 HashMap 静默覆盖凭据，导致 refresh_token 丢失；
+        //    在回写文件前校验，避免将非法配置落盘）
         let mut seen: std::collections::HashSet<u64> = std::collections::HashSet::new();
         for cred in &creds {
             let id = cred.id.expect("已补齐 id");
@@ -88,6 +87,11 @@ impl CredentialStore {
                     "credentials.json 含重复 id {id}：拒绝启动以避免凭据被静默覆盖"
                 )));
             }
+        }
+
+        // 4. 仅多格式且确实补齐了 id/machineId 时回写，避免空目录/只读目录误创建空 credentials.json
+        if is_multiple && needs_save {
+            file.save(&creds, true)?;
         }
 
         // 5. 收集 ValidationIssue（api_key 凭据缺 kiroApiKey）
@@ -158,6 +162,7 @@ impl CredentialStore {
             *next
         };
         cred.id = Some(id);
+        cred.ephemeral = false;
         cred.canonicalize_auth_method();
 
         if cred.machine_id.is_none() && self.config.kiro.machine_id.is_none() {
@@ -175,6 +180,27 @@ impl CredentialStore {
         Ok(id)
     }
 
+    /// 添加仅内存的临时凭据（如 `KIRO_API_KEY` 环境变量注入）：
+    /// 自动分配 id 与 machineId，标记 `ephemeral = true`，不触发写盘；
+    /// 且后续任何持久化路径都会过滤该凭据，避免环境变量密钥泄露到 `credentials.json`。
+    pub fn add_ephemeral(&self, mut cred: Credential) -> u64 {
+        let id = {
+            let mut next = self.next_id.lock();
+            *next += 1;
+            *next
+        };
+        cred.id = Some(id);
+        cred.ephemeral = true;
+        cred.canonicalize_auth_method();
+
+        if cred.machine_id.is_none() && self.config.kiro.machine_id.is_none() {
+            cred.machine_id = Some(self.resolver.resolve(&cred, &self.config));
+        }
+
+        self.inner.lock().insert(id, cred);
+        id
+    }
+
     /// 持久化失败时回滚内存
     pub fn remove(&self, id: u64) -> Result<bool, ConfigError> {
         let removed = {
@@ -184,6 +210,9 @@ impl CredentialStore {
         let Some(cred) = removed else {
             return Ok(false);
         };
+        if cred.ephemeral {
+            return Ok(true);
+        }
         if let Err(e) = self.persist() {
             self.inner.lock().insert(id, cred);
             return Err(e);
@@ -191,12 +220,13 @@ impl CredentialStore {
         Ok(true)
     }
 
-    /// 将候选快照保存到磁盘（仅多格式），按 priority/id 排序。
+    /// 将候选快照保存到磁盘（仅多格式），过滤 ephemeral 凭据后按 priority/id 排序。
     /// 调用方必须持有 `persist_lock`。
     fn save_candidate_locked(&self, mut creds: Vec<Credential>) -> Result<bool, ConfigError> {
         if !self.is_multiple {
             return Ok(false);
         }
+        creds.retain(|c| !c.ephemeral);
         creds.sort_by_key(|c| (c.priority, c.id.unwrap_or(0)));
         self.file.save(&creds, true)
     }
@@ -215,9 +245,12 @@ impl CredentialStore {
         let Some(cred) = map.get_mut(&id) else {
             return Ok(false);
         };
+        let is_ephemeral = cred.ephemeral;
         cred.apply_refresh(outcome);
         drop(map);
-        self.persist()?;
+        if !is_ephemeral {
+            self.persist()?;
+        }
         Ok(true)
     }
 
@@ -236,9 +269,12 @@ impl CredentialStore {
         if cred.subscription_title.as_deref() == Some(title) {
             return Ok(true);
         }
+        let is_ephemeral = cred.ephemeral;
         cred.subscription_title = Some(title.to_string());
         drop(map);
-        self.persist()?;
+        if !is_ephemeral {
+            self.persist()?;
+        }
         Ok(true)
     }
 
@@ -253,8 +289,12 @@ impl CredentialStore {
     ) -> Result<bool, ConfigError> {
         let _persist_guard = self.persist_lock.lock();
         let mut map = self.inner.lock();
-        if !map.contains_key(&id) {
+        let Some(existing) = map.get_mut(&id) else {
             return Ok(false);
+        };
+        if existing.ephemeral {
+            existing.apply_refresh(outcome);
+            return Ok(true);
         }
         let mut candidate = map.clone();
         if let Some(c) = candidate.get_mut(&id) {
@@ -271,8 +311,12 @@ impl CredentialStore {
     pub fn set_priority(&self, id: u64, priority: u32) -> Result<bool, ConfigError> {
         let _persist_guard = self.persist_lock.lock();
         let mut map = self.inner.lock();
-        if !map.contains_key(&id) {
+        let Some(existing) = map.get_mut(&id) else {
             return Ok(false);
+        };
+        if existing.ephemeral {
+            existing.priority = priority;
+            return Ok(true);
         }
         let mut candidate = map.clone();
         if let Some(c) = candidate.get_mut(&id) {
@@ -289,8 +333,12 @@ impl CredentialStore {
     pub fn set_disabled(&self, id: u64, disabled: bool) -> Result<bool, ConfigError> {
         let _persist_guard = self.persist_lock.lock();
         let mut map = self.inner.lock();
-        if !map.contains_key(&id) {
+        let Some(existing) = map.get_mut(&id) else {
             return Ok(false);
+        };
+        if existing.ephemeral {
+            existing.disabled = disabled;
+            return Ok(true);
         }
         let mut candidate = map.clone();
         if let Some(c) = candidate.get_mut(&id) {
@@ -309,8 +357,14 @@ impl CredentialStore {
         }
         // 必须在取得快照前加锁，并持有到写盘结束；否则旧快照可能后写覆盖新值。
         let _persist_guard = self.persist_lock.lock();
-        // 按 priority/id 排序后落盘（与原文件字段顺序一致）
-        let mut sorted: Vec<Credential> = self.inner.lock().values().cloned().collect();
+        // 过滤 ephemeral 凭据，按 priority/id 排序后落盘（与原文件字段顺序一致）
+        let mut sorted: Vec<Credential> = self
+            .inner
+            .lock()
+            .values()
+            .filter(|c| !c.ephemeral)
+            .cloned()
+            .collect();
         sorted.sort_by_key(|c| (c.priority, c.id.unwrap_or(0)));
         self.file.save(&sorted, true)
     }
@@ -820,6 +874,109 @@ mod tests {
                 .and_then(|c| c.refresh_token.as_deref()),
             Some("rt-b-new")
         );
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn load_missing_file_and_ephemeral_ops_do_not_create_file() {
+        let path = tmp_path("missing-ephemeral");
+        assert!(!path.exists());
+
+        let file = Arc::new(CredentialsFileStore::new(Some(path.clone())));
+        let (store, issues) = CredentialStore::load(
+            file,
+            Arc::new(Config::default()),
+            Arc::new(MachineIdResolver::new()),
+        )
+        .unwrap();
+        assert!(issues.is_empty());
+        assert!(store.is_multiple());
+        assert_eq!(store.count(), 0);
+        assert!(!path.exists(), "空目录启动不应创建空的 credentials.json");
+
+        let env_id = store.add_ephemeral(Credential {
+            kiro_api_key: Some("ksk_env_only_secret".to_string()),
+            auth_method: Some("api_key".to_string()),
+            priority: 0,
+            ..Default::default()
+        });
+        assert!(env_id > 0);
+        assert!(store.get(env_id).unwrap().ephemeral);
+        assert!(!path.exists(), "注入 ephemeral 凭据不得创建 credentials.json");
+
+        // 修改/移除 ephemeral 凭据同样不落盘
+        assert!(store.set_priority(env_id, 3).unwrap());
+        assert!(store.set_disabled(env_id, true).unwrap());
+        assert!(
+            store
+                .set_subscription_title_best_effort(env_id, "KIRO PRO")
+                .unwrap()
+        );
+        assert!(!path.exists());
+        assert!(store.remove(env_id).unwrap());
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn ephemeral_credential_is_filtered_from_all_persistence_paths() {
+        let json = r#"[
+            {"id":1,"refreshToken":"rt-file","authMethod":"social","priority":2}
+        ]"#;
+        let (store, _, path) = make_store_from(json, "ephemeral-filter");
+
+        let env_secret = "ksk_env_must_never_leak_to_disk";
+        let env_id = store.add_ephemeral(Credential {
+            kiro_api_key: Some(env_secret.to_string()),
+            auth_method: Some("api_key".to_string()),
+            priority: 0,
+            ..Default::default()
+        });
+        assert_eq!(env_id, 2);
+        assert!(!fs::read_to_string(&path).unwrap().contains(env_secret));
+
+        // 触发所有持久化写盘路径：persist() 与 save_candidate_locked()
+        store.set_priority(1, 5).unwrap();
+        assert!(!fs::read_to_string(&path).unwrap().contains(env_secret));
+
+        store.set_disabled(1, true).unwrap();
+        assert!(!fs::read_to_string(&path).unwrap().contains(env_secret));
+
+        store
+            .apply_refresh_best_effort(1, &refresh_outcome("at-1", Some("rt-1")))
+            .unwrap();
+        assert!(!fs::read_to_string(&path).unwrap().contains(env_secret));
+
+        store
+            .apply_refresh_persisted(1, &refresh_outcome("at-2", Some("rt-2")))
+            .unwrap();
+        assert!(!fs::read_to_string(&path).unwrap().contains(env_secret));
+
+        store
+            .set_subscription_title_best_effort(1, "KIRO PRO")
+            .unwrap();
+        assert!(!fs::read_to_string(&path).unwrap().contains(env_secret));
+
+        let persistent_id = store
+            .add(Credential {
+                refresh_token: Some("rt-added".to_string()),
+                auth_method: Some("social".to_string()),
+                priority: 1,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(persistent_id, 3);
+        let content = fs::read_to_string(&path).unwrap();
+        assert!(!content.contains(env_secret));
+        let persisted: Vec<Credential> = serde_json::from_str(&content).unwrap();
+        let persisted_ids: Vec<u64> = persisted.into_iter().filter_map(|c| c.id).collect();
+        assert_eq!(persisted_ids, vec![3, 1]);
+
+        store.remove(persistent_id).unwrap();
+        let content_after_rm = fs::read_to_string(&path).unwrap();
+        assert!(!content_after_rm.contains(env_secret));
+        // 内存中 ephemeral 凭据仍完好
+        assert!(store.get(env_id).is_some());
+
         let _ = fs::remove_file(&path);
     }
 }

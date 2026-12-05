@@ -78,6 +78,11 @@ pub struct Credential {
 
     #[serde(skip_serializing_if = "Option::is_none")]
     pub endpoint: Option<String>,
+
+    /// 仅内存临时凭据标记（如 `KIRO_API_KEY` 环境变量注入）：
+    /// 不序列化到磁盘，持久化时过滤，同 priority 下优先于文件凭据。
+    #[serde(skip)]
+    pub ephemeral: bool,
 }
 
 fn is_zero(value: &u32) -> bool {
@@ -199,6 +204,14 @@ impl Credential {
                 .as_deref()
                 .map(|m| m.eq_ignore_ascii_case("api_key") || m.eq_ignore_ascii_case("apikey"))
                 .unwrap_or(false)
+    }
+
+    /// 凭据选择排序键（元组越小优先级越高）：
+    /// 1. `priority` 升序；
+    /// 2. 同 `priority` 时，仅内存环境变量凭据（`ephemeral == true`）优先于文件凭据；
+    /// 3. 仍平局时按 `id` 升序，保证结果确定性。
+    pub fn selection_sort_key(&self, id: u64) -> (u32, bool, u64) {
+        (self.priority, !self.ephemeral, id)
     }
 
     /// 把 [`RefreshOutcome`] 写回凭据。
@@ -750,5 +763,28 @@ mod tests {
         cred.apply_refresh(&outcome);
         assert_eq!(cred.profile_arn.as_deref(), Some("kept-arn"));
         assert_eq!(cred.refresh_token.as_deref(), Some("rt"));
+    }
+
+    #[test]
+    fn ephemeral_is_skipped_by_serde_and_outranks_persisted_on_tied_priority() {
+        let env_cred = Credential {
+            kiro_api_key: Some("ksk_test".to_string()),
+            auth_method: Some("api_key".to_string()),
+            priority: 0,
+            ephemeral: true,
+            ..Default::default()
+        };
+        let json = env_cred.to_pretty_json().unwrap();
+        assert!(!json.contains("ephemeral"));
+
+        let parsed = Credential::from_json(r#"{"kiroApiKey":"ksk_test","ephemeral":true}"#).unwrap();
+        assert!(!parsed.ephemeral, "JSON 中的 ephemeral 不应被反序列化");
+
+        let file_cred = Credential {
+            priority: 0,
+            ephemeral: false,
+            ..Default::default()
+        };
+        assert!(env_cred.selection_sort_key(99) < file_cred.selection_sort_key(1));
     }
 }

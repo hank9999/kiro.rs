@@ -666,8 +666,8 @@ impl CredentialPool {
             .filter(|(id, _)| {
                 Some(**id) != current && !state_map.get(id).map(|s| s.disabled).unwrap_or(false)
             })
-            // priority 平局按 id 升序，结果稳定
-            .min_by_key(|(id, c)| (c.priority, **id));
+            // priority 升序；同 priority 时 ephemeral 环境变量凭据优先，再按 id 升序
+            .min_by_key(|(id, c)| c.selection_sort_key(**id));
 
         if let Some((next_id, cred)) = next {
             tracing::info!("已切换到凭据 #{}（优先级 {}）", next_id, cred.priority);
@@ -695,8 +695,8 @@ impl CredentialPool {
         let best = store_map
             .iter()
             .filter(|(id, _)| !state_map.get(id).map(|s| s.disabled).unwrap_or(false))
-            // priority 平局按 id 升序，结果稳定
-            .min_by_key(|(id, c)| (c.priority, **id));
+            // priority 升序；同 priority 时 ephemeral 环境变量凭据优先，再按 id 升序
+            .min_by_key(|(id, c)| c.selection_sort_key(**id));
 
         if let Some((new_id, cred)) = best {
             let mut current = self.current_id.lock();
@@ -769,10 +769,46 @@ impl CredentialPool {
 
         // 4. 写入 store（自动分配 id + 持久化）
         let new_id = self.store.add(new_cred)?;
-        // 5. state 初始化为 enabled
+        // 5. state 初始化为 enabled，并按 priority 模式重选最高优先级凭据
         self.state.upsert(new_id, EntryState::default());
+        self.select_highest_priority();
 
         tracing::info!("成功添加凭据 #{}", new_id);
+        Ok(new_id)
+    }
+
+    /// 注入仅内存的环境变量 API Key 凭据（如 `KIRO_API_KEY`）：
+    /// - 标记为 `ephemeral = true`，不落盘且后续持久化自动过滤；
+    /// - `priority = 0`，同优先级排序中优先于文件凭据；
+    /// - 注入后立即重选 `current_id`。
+    pub fn add_ephemeral_api_key(&self, api_key: String) -> Result<u64, AdminPoolError> {
+        if api_key.is_empty() {
+            return Err(AdminPoolError::EmptyApiKey);
+        }
+
+        let new_hash = sha256_hex(&api_key);
+        let exists = self
+            .store
+            .snapshot()
+            .values()
+            .any(|c| c.kiro_api_key.as_deref().map(sha256_hex).as_deref() == Some(&new_hash));
+        if exists {
+            return Err(AdminPoolError::DuplicateApiKey);
+        }
+
+        let cred = Credential {
+            kiro_api_key: Some(api_key),
+            auth_method: Some("api_key".to_string()),
+            priority: 0,
+            ephemeral: true,
+            ..Default::default()
+        };
+
+        let new_id = self.store.add_ephemeral(cred);
+        self.state.upsert(new_id, EntryState::default());
+        self.select_highest_priority();
+
+        tracing::info!("成功注入仅内存 API Key 凭据 #{}", new_id);
         Ok(new_id)
     }
 
@@ -2333,6 +2369,181 @@ mod tests {
             "最后一条可用凭据被禁用后 current_id 应清空"
         );
         assert_eq!(snap.available, 0);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn ephemeral_api_key_not_persisted_when_credentials_file_missing() {
+        let path = tmp_path("env-missing-file");
+        assert!(!path.exists());
+
+        let file = Arc::new(CredentialsFileStore::new(Some(path.clone())));
+        let config = Arc::new(Config::default());
+        let resolver = Arc::new(MachineIdResolver::new());
+        let (store, _) = CredentialStore::load(file, config.clone(), resolver.clone()).unwrap();
+        let pool = CredentialPool::new(
+            Arc::new(store),
+            Arc::new(CredentialState::new()),
+            Arc::new(CredentialStats::new()),
+            None,
+            config,
+            resolver,
+        );
+        pool.install_initial_states(&HashSet::new(), &HashSet::new());
+
+        let env_id = pool
+            .add_ephemeral_api_key("ksk_env_only_key_123456".to_string())
+            .unwrap();
+        assert!(env_id > 0);
+        assert!(!path.exists(), "仅注入 KIRO_API_KEY 不得在磁盘创建 credentials.json");
+
+        let snap = pool.admin_snapshot();
+        assert_eq!(snap.current_id, env_id, "注入后 current_id 应立即指向环境变量凭据");
+
+        let ctx = pool.acquire(None).await.unwrap();
+        assert_eq!(ctx.id, env_id);
+        assert_eq!(ctx.token, "ksk_env_only_key_123456");
+    }
+
+    #[tokio::test]
+    async fn ephemeral_api_key_overrides_existing_priority_0_and_never_leaks_to_disk() {
+        let path = tmp_path("env-highest-priority");
+        let arr = serde_json::json!([
+            {
+                "id": 1,
+                "refreshToken": "rt-p5",
+                "accessToken": "at-p5",
+                "expiresAt": far_future_expires_at(),
+                "authMethod": "social",
+                "priority": 5
+            },
+            {
+                "id": 2,
+                "refreshToken": "rt-p0",
+                "accessToken": "at-p0",
+                "expiresAt": far_future_expires_at(),
+                "authMethod": "social",
+                "priority": 0
+            }
+        ]);
+        fs::write(&path, serde_json::to_string_pretty(&arr).unwrap()).unwrap();
+
+        let file = Arc::new(CredentialsFileStore::new(Some(path.clone())));
+        let mut config = Config::default();
+        config.features.load_balancing_mode = MODE_PRIORITY.to_string();
+        let config = Arc::new(config);
+        let resolver = Arc::new(MachineIdResolver::new());
+        let (store, _) = CredentialStore::load(file, config.clone(), resolver.clone()).unwrap();
+        let pool = CredentialPool::new(
+            Arc::new(store),
+            Arc::new(CredentialState::new()),
+            Arc::new(CredentialStats::new()),
+            None,
+            config,
+            resolver,
+        );
+        pool.install_initial_states(&HashSet::new(), &HashSet::new());
+        assert_eq!(pool.admin_snapshot().current_id, 2);
+
+        let env_secret = "ksk_env_top_priority_secret";
+        let env_id = pool.add_ephemeral_api_key(env_secret.to_string()).unwrap();
+        assert_eq!(env_id, 3);
+
+        // 即使已有 id=2 的 priority=0 凭据且 install_initial_states 已选定它，
+        // 环境变量凭据仍必须抢占 current_id 并被首请求选中
+        assert_eq!(pool.admin_snapshot().current_id, env_id);
+        let ctx = pool.acquire(None).await.unwrap();
+        assert_eq!(ctx.id, env_id);
+        assert_eq!(ctx.token, env_secret);
+
+        // 磁盘文件不包含环境变量密钥，后续修改其他凭据也不应将其刷盘
+        pool.set_priority(1, 10).unwrap();
+        assert!(!fs::read_to_string(&path).unwrap().contains(env_secret));
+
+        // 禁用环境变量凭据后应回退到 priority=0 的 id=2
+        pool.set_disabled(env_id, true).unwrap();
+        assert!(pool.switch_to_next());
+        assert_eq!(pool.admin_snapshot().current_id, 2);
+
+        let _ = fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn add_credential_updates_current_id_from_empty_and_on_higher_priority() {
+        let path = tmp_path("admin-add-select");
+        let file = Arc::new(CredentialsFileStore::new(Some(path.clone())));
+        let mut config = Config::default();
+        config.features.load_balancing_mode = MODE_PRIORITY.to_string();
+        let config = Arc::new(config);
+        let resolver = Arc::new(MachineIdResolver::new());
+        let (store, _) = CredentialStore::load(file, config.clone(), resolver.clone()).unwrap();
+        let pool = CredentialPool::new(
+            Arc::new(store),
+            Arc::new(CredentialState::new()),
+            Arc::new(CredentialStats::new()),
+            None,
+            config,
+            resolver,
+        );
+        pool.install_initial_states(&HashSet::new(), &HashSet::new());
+        assert_eq!(pool.admin_snapshot().current_id, 0);
+
+        // 空池添加首条凭据：current_id 立即更新
+        let id1 = pool
+            .add_credential(Credential {
+                kiro_api_key: Some("ksk_admin_priority_5".to_string()),
+                auth_method: Some("api_key".to_string()),
+                priority: 5,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(pool.admin_snapshot().current_id, id1);
+
+        // 新增更高优先级凭据：current_id 立即切换，acquire 不再粘在旧凭据上
+        let id2 = pool
+            .add_credential(Credential {
+                kiro_api_key: Some("ksk_admin_priority_1".to_string()),
+                auth_method: Some("api_key".to_string()),
+                priority: 1,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(pool.admin_snapshot().current_id, id2);
+        let ctx = pool.acquire(None).await.unwrap();
+        assert_eq!(ctx.id, id2);
+
+        // 新增更低优先级凭据：保持当前最高优先级凭据不变
+        let _id3 = pool
+            .add_credential(Credential {
+                kiro_api_key: Some("ksk_admin_priority_10".to_string()),
+                auth_method: Some("api_key".to_string()),
+                priority: 10,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(pool.admin_snapshot().current_id, id2);
+
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn ephemeral_api_key_rejects_empty_and_duplicate() {
+        let (pool, path) = pool_with_n_credentials(0, MODE_PRIORITY);
+        assert!(matches!(
+            pool.add_ephemeral_api_key(String::new()),
+            Err(AdminPoolError::EmptyApiKey)
+        ));
+        let id = pool
+            .add_ephemeral_api_key("ksk_dup_check_key".to_string())
+            .unwrap();
+        assert!(id > 0);
+        assert!(matches!(
+            pool.add_ephemeral_api_key("ksk_dup_check_key".to_string()),
+            Err(AdminPoolError::DuplicateApiKey)
+        ));
         let _ = fs::remove_file(&path);
     }
 }

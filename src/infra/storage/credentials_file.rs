@@ -16,8 +16,9 @@ impl CredentialsFileStore {
 
     /// 加载凭据文件，返回 (按 priority 排序的凭据, is_multiple_format)
     ///
-    /// - 文件不存在：返回 (vec![], false)
-    /// - 文件为空：返回 (vec![], false)
+    /// - 未配置文件路径（None）：返回 (vec![], false)
+    /// - 文件不存在：返回 (vec![], true)（视为多凭据格式，便于后续 Admin 添加持久化）
+    /// - 文件为空：返回 (vec![], true)
     /// - 单对象格式：返回 (vec![cred], false)
     /// - 数组格式：返回 (sorted_vec, true)
     pub fn load(&self) -> Result<(Vec<Credential>, bool), ConfigError> {

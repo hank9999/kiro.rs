@@ -21,8 +21,8 @@ impl CredentialSelector for PrioritySelector {
         candidates
             .iter()
             .filter(|v| !needs_opus || v.credential.supports_opus())
-            // priority 平局时按 id 升序，避免 HashMap 顺序导致候选不稳定
-            .min_by_key(|v| (v.credential.priority, v.id))
+            // priority 升序；同 priority 时 ephemeral 环境变量凭据优先，再按 id 升序
+            .min_by_key(|v| v.credential.selection_sort_key(v.id))
             .map(|v| v.id)
     }
 }
@@ -165,5 +165,37 @@ mod tests {
         let st = stats(0);
         let candidates = vec![view(1, &c1, &s, &st)];
         assert_eq!(selector.select(&candidates, Some("claude-opus-4")), None);
+    }
+
+    #[test]
+    fn select_prefers_ephemeral_over_persisted_on_tied_priority() {
+        let selector = PrioritySelector::new();
+        let persisted = Credential {
+            priority: 0,
+            ephemeral: false,
+            ..Default::default()
+        };
+        let env_cred = Credential {
+            priority: 0,
+            ephemeral: true,
+            ..Default::default()
+        };
+        let s = enabled();
+        let st = stats(0);
+        // 即使 ephemeral 的 id 更大，同 priority 下也应优先于文件凭据
+        let candidates = vec![view(1, &persisted, &s, &st), view(99, &env_cred, &s, &st)];
+        assert_eq!(selector.select(&candidates, None), Some(99));
+
+        // priority 更小的凭据仍然胜出（尊重显式优先级调整）
+        let lower_priority_env = Credential {
+            priority: 1,
+            ephemeral: true,
+            ..Default::default()
+        };
+        let candidates2 = vec![
+            view(1, &persisted, &s, &st),
+            view(99, &lower_priority_env, &s, &st),
+        ];
+        assert_eq!(selector.select(&candidates2, None), Some(1));
     }
 }
